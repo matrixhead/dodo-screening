@@ -1,0 +1,6 @@
+assignment.docx
+DESIGN.md
+/target
+.env
+*.swp
+.DS_Store

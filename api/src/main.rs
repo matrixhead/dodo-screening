@@ -32,6 +32,9 @@ async fn main() -> anyhow::Result<()> {
         .connect(&database_url)
         .await?;
 
+    sqlx::migrate!("./migrations").run(&db).await?;
+    tracing::info!("migrations applied");
+
     let state = AppState { db };
 
     let app = Router::new()
