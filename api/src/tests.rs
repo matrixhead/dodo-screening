@@ -4,6 +4,8 @@
 // fully isolated and can run in parallel. We drive the Router with
 // tower::ServiceExt::oneshot — no TCP listener, no port juggling.
 
+use std::time::Duration;
+
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
 use axum::response::Response;
@@ -12,7 +14,16 @@ use serde_json::{json, Value};
 use sqlx::PgPool;
 use tower::ServiceExt;
 
-use crate::{auth, build_app, AppState};
+use crate::{auth, build_app, psp::PspClient, AppState};
+
+/// Build a complete AppState for tests. The PSP URL points at nothing — any
+/// test that exercises /pay should construct its own state with a real (or
+/// mocked) PSP. None of the tests below ever dial it.
+fn test_state(db: PgPool) -> AppState {
+    let psp = PspClient::new("http://127.0.0.1:1".into(), Duration::from_millis(50))
+        .expect("psp client builder");
+    AppState { db, psp }
+}
 
 // ---- helpers ---------------------------------------------------------------
 
@@ -74,7 +85,7 @@ async fn bootstrap(app: &Router, name: &str) -> (String, String, String) {
 
 #[sqlx::test]
 async fn create_business_returns_business_and_plaintext_key(pool: PgPool) {
-    let app = build_app(AppState { db: pool });
+    let app = build_app(test_state(pool));
     let resp = app
         .oneshot(post("/businesses", json!({ "name": "Acme" }), None))
         .await
@@ -93,7 +104,7 @@ async fn create_business_returns_business_and_plaintext_key(pool: PgPool) {
 
 #[sqlx::test]
 async fn create_business_with_empty_name_returns_400(pool: PgPool) {
-    let app = build_app(AppState { db: pool });
+    let app = build_app(test_state(pool));
     let resp = app
         .oneshot(post("/businesses", json!({ "name": "" }), None))
         .await
@@ -107,7 +118,7 @@ async fn create_business_with_empty_name_returns_400(pool: PgPool) {
 
 #[sqlx::test]
 async fn missing_authorization_header_returns_401(pool: PgPool) {
-    let app = build_app(AppState { db: pool });
+    let app = build_app(test_state(pool));
     let resp = app
         .oneshot(post("/api-keys", json!({}), None))
         .await
@@ -119,7 +130,7 @@ async fn missing_authorization_header_returns_401(pool: PgPool) {
 
 #[sqlx::test]
 async fn unknown_bearer_token_returns_401(pool: PgPool) {
-    let app = build_app(AppState { db: pool });
+    let app = build_app(test_state(pool));
     let resp = app
         .oneshot(post("/api-keys", json!({}), Some("definitely-not-a-real-key")))
         .await
@@ -129,7 +140,7 @@ async fn unknown_bearer_token_returns_401(pool: PgPool) {
 
 #[sqlx::test]
 async fn non_bearer_scheme_returns_401(pool: PgPool) {
-    let app = build_app(AppState { db: pool });
+    let app = build_app(test_state(pool));
     let req = Request::builder()
         .method("POST")
         .uri("/api-keys")
@@ -145,7 +156,7 @@ async fn non_bearer_scheme_returns_401(pool: PgPool) {
 
 #[sqlx::test]
 async fn rotation_mints_a_new_plaintext_key(pool: PgPool) {
-    let app = build_app(AppState { db: pool });
+    let app = build_app(test_state(pool));
     let (_biz, owner, _kid) = bootstrap(&app, "Acme").await;
 
     let resp = app
@@ -161,7 +172,7 @@ async fn rotation_mints_a_new_plaintext_key(pool: PgPool) {
 
 #[sqlx::test]
 async fn rotation_is_additive_both_keys_authenticate(pool: PgPool) {
-    let app = build_app(AppState { db: pool });
+    let app = build_app(test_state(pool));
     let (_biz, owner, _kid) = bootstrap(&app, "Acme").await;
 
     let new_resp = app
@@ -190,7 +201,7 @@ async fn rotation_is_additive_both_keys_authenticate(pool: PgPool) {
 
 #[sqlx::test]
 async fn revoking_a_key_kills_only_that_key(pool: PgPool) {
-    let app = build_app(AppState { db: pool });
+    let app = build_app(test_state(pool));
     let (_biz, owner, _kid) = bootstrap(&app, "Acme").await;
 
     // Mint a second key and revoke it (using owner as authenticator).
@@ -232,7 +243,7 @@ async fn revoking_a_key_kills_only_that_key(pool: PgPool) {
 
 #[sqlx::test]
 async fn revoke_is_idempotent_returns_same_timestamp(pool: PgPool) {
-    let app = build_app(AppState { db: pool });
+    let app = build_app(test_state(pool));
     let (_biz, owner, _kid) = bootstrap(&app, "Acme").await;
     let new_resp = app
         .clone()
@@ -261,7 +272,7 @@ async fn revoke_is_idempotent_returns_same_timestamp(pool: PgPool) {
 
 #[sqlx::test]
 async fn cross_tenant_revoke_returns_404(pool: PgPool) {
-    let app = build_app(AppState { db: pool });
+    let app = build_app(test_state(pool));
     let (_a_biz, _a_key, a_kid) = bootstrap(&app, "A").await;
     let (_b_biz, b_key, _b_kid) = bootstrap(&app, "B").await;
 
@@ -283,7 +294,7 @@ async fn cross_tenant_revoke_returns_404(pool: PgPool) {
 
 #[sqlx::test]
 async fn revoke_nonexistent_id_returns_404(pool: PgPool) {
-    let app = build_app(AppState { db: pool });
+    let app = build_app(test_state(pool));
     let (_biz, owner, _kid) = bootstrap(&app, "Acme").await;
     let fake = uuid::Uuid::new_v4();
     let resp = app
@@ -331,7 +342,7 @@ fn key_prefix_is_first_8_chars() {
 
 #[sqlx::test]
 async fn create_customer_returns_201_with_fields(pool: PgPool) {
-    let app = build_app(AppState { db: pool });
+    let app = build_app(test_state(pool));
     let (_b, key, _kid) = bootstrap(&app, "Acme").await;
 
     let resp = app
@@ -351,7 +362,7 @@ async fn create_customer_returns_201_with_fields(pool: PgPool) {
 
 #[sqlx::test]
 async fn create_customer_rejects_missing_fields(pool: PgPool) {
-    let app = build_app(AppState { db: pool });
+    let app = build_app(test_state(pool));
     let (_b, key, _kid) = bootstrap(&app, "Acme").await;
 
     for (body, field) in [
@@ -370,7 +381,7 @@ async fn create_customer_rejects_missing_fields(pool: PgPool) {
 #[sqlx::test]
 async fn customers_are_tenant_scoped(pool: PgPool) {
     // A creates a customer; B should not see it via list or get.
-    let app = build_app(AppState { db: pool });
+    let app = build_app(test_state(pool));
     let (_a_biz, a_key, _) = bootstrap(&app, "A").await;
     let (_b_biz, b_key, _) = bootstrap(&app, "B").await;
     let a_cust = make_customer(&app, &a_key, "Alpha").await;
@@ -392,7 +403,7 @@ async fn customers_are_tenant_scoped(pool: PgPool) {
 
 #[sqlx::test]
 async fn list_customers_returns_business_set(pool: PgPool) {
-    let app = build_app(AppState { db: pool });
+    let app = build_app(test_state(pool));
     let (_b, key, _kid) = bootstrap(&app, "Acme").await;
     make_customer(&app, &key, "alpha").await;
     make_customer(&app, &key, "beta").await;
@@ -417,7 +428,7 @@ async fn list_customers_returns_business_set(pool: PgPool) {
 
 #[sqlx::test]
 async fn create_invoice_computes_total_server_side(pool: PgPool) {
-    let app = build_app(AppState { db: pool });
+    let app = build_app(test_state(pool));
     let (_b, key, _kid) = bootstrap(&app, "Acme").await;
     let cid = make_customer(&app, &key, "jane").await;
 
@@ -450,7 +461,7 @@ async fn create_invoice_computes_total_server_side(pool: PgPool) {
 
 #[sqlx::test]
 async fn create_invoice_rejects_empty_line_items(pool: PgPool) {
-    let app = build_app(AppState { db: pool });
+    let app = build_app(test_state(pool));
     let (_b, key, _kid) = bootstrap(&app, "Acme").await;
     let cid = make_customer(&app, &key, "jane").await;
 
@@ -471,7 +482,7 @@ async fn create_invoice_rejects_empty_line_items(pool: PgPool) {
 
 #[sqlx::test]
 async fn create_invoice_rejects_bad_quantity_and_amount(pool: PgPool) {
-    let app = build_app(AppState { db: pool });
+    let app = build_app(test_state(pool));
     let (_b, key, _kid) = bootstrap(&app, "Acme").await;
     let cid = make_customer(&app, &key, "jane").await;
 
@@ -504,7 +515,7 @@ async fn create_invoice_rejects_bad_quantity_and_amount(pool: PgPool) {
 
 #[sqlx::test]
 async fn create_invoice_rejects_cross_tenant_customer(pool: PgPool) {
-    let app = build_app(AppState { db: pool });
+    let app = build_app(test_state(pool));
     let (_a_biz, a_key, _) = bootstrap(&app, "A").await;
     let (_b_biz, b_key, _) = bootstrap(&app, "B").await;
     let a_cust = make_customer(&app, &a_key, "alpha").await;
@@ -538,7 +549,7 @@ async fn create_invoice_rejects_cross_tenant_customer(pool: PgPool) {
 
 #[sqlx::test]
 async fn get_invoice_returns_full_record(pool: PgPool) {
-    let app = build_app(AppState { db: pool });
+    let app = build_app(test_state(pool));
     let (_b, key, _kid) = bootstrap(&app, "Acme").await;
     let cid = make_customer(&app, &key, "jane").await;
 
@@ -570,7 +581,7 @@ async fn get_invoice_returns_full_record(pool: PgPool) {
 
 #[sqlx::test]
 async fn list_invoices_filters_by_state(pool: PgPool) {
-    let app = build_app(AppState { db: pool });
+    let app = build_app(test_state(pool));
     let (_b, key, _kid) = bootstrap(&app, "Acme").await;
     let cid = make_customer(&app, &key, "jane").await;
 
@@ -615,7 +626,7 @@ async fn list_invoices_filters_by_state(pool: PgPool) {
 
 #[sqlx::test]
 async fn list_invoices_rejects_invalid_state(pool: PgPool) {
-    let app = build_app(AppState { db: pool });
+    let app = build_app(test_state(pool));
     let (_b, key, _kid) = bootstrap(&app, "Acme").await;
     let resp = app
         .oneshot(get("/invoices?state=bogus", Some(&key)))
@@ -626,7 +637,7 @@ async fn list_invoices_rejects_invalid_state(pool: PgPool) {
 
 #[sqlx::test]
 async fn invoices_are_tenant_scoped(pool: PgPool) {
-    let app = build_app(AppState { db: pool });
+    let app = build_app(test_state(pool));
     let (_a_biz, a_key, _) = bootstrap(&app, "A").await;
     let (_b_biz, b_key, _) = bootstrap(&app, "B").await;
     let a_cust = make_customer(&app, &a_key, "alpha").await;

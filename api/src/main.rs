@@ -1,6 +1,7 @@
 mod auth;
 mod error;
 mod handlers;
+mod psp;
 
 #[cfg(test)]
 mod tests;
@@ -22,6 +23,7 @@ use tower_http::trace::TraceLayer;
 #[derive(Clone)]
 pub struct AppState {
     pub db: PgPool,
+    pub psp: psp::PspClient,
 }
 
 #[tokio::main]
@@ -35,6 +37,8 @@ async fn main() -> anyhow::Result<()> {
 
     let database_url = std::env::var("DATABASE_URL")
         .map_err(|_| anyhow::anyhow!("DATABASE_URL must be set"))?;
+    let psp_url =
+        std::env::var("PSP_URL").map_err(|_| anyhow::anyhow!("PSP_URL must be set"))?;
     let port: u16 = std::env::var("PORT")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -49,7 +53,8 @@ async fn main() -> anyhow::Result<()> {
     sqlx::migrate!("./migrations").run(&db).await?;
     tracing::info!("migrations applied");
 
-    let state = AppState { db };
+    let psp = psp::PspClient::new(psp_url, Duration::from_secs(5))?;
+    let state = AppState { db, psp };
     let app = build_app(state);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
