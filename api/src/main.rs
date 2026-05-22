@@ -1,13 +1,27 @@
+mod auth;
+mod error;
+mod handlers;
+
+#[cfg(test)]
+mod tests;
+
 use std::{net::SocketAddr, time::Duration};
 
-use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::get, Json, Router};
+use axum::{
+    extract::State,
+    http::StatusCode,
+    middleware,
+    response::IntoResponse,
+    routing::{get, post},
+    Json, Router,
+};
 use serde_json::json;
 use sqlx::{postgres::PgPoolOptions, PgPool};
 use tower_http::trace::TraceLayer;
 
 #[derive(Clone)]
-struct AppState {
-    db: PgPool,
+pub struct AppState {
+    pub db: PgPool,
 }
 
 #[tokio::main]
@@ -36,17 +50,41 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("migrations applied");
 
     let state = AppState { db };
-
-    let app = Router::new()
-        .route("/health", get(health))
-        .layer(TraceLayer::new_for_http())
-        .with_state(state);
+    let app = build_app(state);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     tracing::info!(%addr, "api listening");
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+pub fn build_app(state: AppState) -> Router {
+    // Routes that require a valid, non-revoked API key.
+    let protected = Router::<AppState>::new()
+        .route("/api-keys", post(handlers::create_api_key))
+        .route("/api-keys/{id}/revoke", post(handlers::revoke_api_key))
+        .route(
+            "/customers",
+            post(handlers::create_customer).get(handlers::list_customers),
+        )
+        .route("/customers/{id}", get(handlers::get_customer))
+        .route(
+            "/invoices",
+            post(handlers::create_invoice).get(handlers::list_invoices),
+        )
+        .route("/invoices/{id}", get(handlers::get_invoice))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::require_api_key,
+        ));
+
+    Router::<AppState>::new()
+        .route("/health", get(health))
+        .route("/businesses", post(handlers::create_business))
+        .merge(protected)
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
 }
 
 async fn health(State(state): State<AppState>) -> impl IntoResponse {
