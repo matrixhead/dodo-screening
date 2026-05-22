@@ -2,17 +2,21 @@
 
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
     Extension, Json,
 };
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::types::Json as DbJson;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use sqlx::{types::Json as DbJson, PgPool};
 use uuid::Uuid;
 
 use crate::{
     auth::{generate_key, hash_key, key_prefix, BusinessId},
     error::ApiError,
+    psp::PspOutcome,
     AppState,
 };
 
@@ -406,4 +410,389 @@ pub async fn list_invoices(
     };
 
     Ok(Json(ListResponse { data: rows }))
+}
+
+// --- Payment attempts --------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct PayRequest {
+    pub card_token: String,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct PaymentAttempt {
+    pub id: Uuid,
+    pub invoice_id: Uuid,
+    pub status: String,
+    pub psp_ref: Option<String>,
+    pub failure_code: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+fn sha256_hex(s: &str) -> String {
+    let digest = Sha256::digest(s.as_bytes());
+    hex::encode(digest)
+}
+
+fn require_idempotency_key(headers: &HeaderMap) -> Result<String, ApiError> {
+    let raw = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| ApiError::BadRequest("idempotency-key header is required".into()))?;
+    if raw.trim().is_empty() {
+        return Err(ApiError::BadRequest("idempotency-key cannot be empty".into()));
+    }
+    Ok(raw.to_owned())
+}
+
+// Existing-attempt projection. response_snapshot is JSONB; we read it as Value
+// and either replay it (terminal) or ignore it (pending).
+#[derive(sqlx::FromRow)]
+struct ExistingAttempt {
+    id: Uuid,
+    status: String,
+    request_hash: String,
+    response_snapshot: Option<Value>,
+}
+
+// 0-row gate: either the invoice doesn't exist for this tenant (→ 404) or it's
+// not in `open` (→ 409 with the current_state so the caller knows what to do).
+async fn classify_gate_failure(
+    db: &PgPool,
+    business_id: Uuid,
+    invoice_id: Uuid,
+) -> (StatusCode, Json<Value>) {
+    let state: Option<String> = sqlx::query_scalar(
+        "SELECT state FROM invoices WHERE id = $1 AND business_id = $2",
+    )
+    .bind(invoice_id)
+    .bind(business_id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten();
+
+    match state {
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": { "code": "not_found", "message": "invoice not found" } })),
+        ),
+        Some(s) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": {
+                    "code": "conflict",
+                    "message": "invoice not in open state",
+                    "current_state": s,
+                }
+            })),
+        ),
+    }
+}
+
+pub async fn pay_invoice(
+    State(state): State<AppState>,
+    Extension(business_id): Extension<BusinessId>,
+    Path(invoice_id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(req): Json<PayRequest>,
+) -> Result<axum::response::Response, ApiError> {
+    // ---- [1] Validate inputs.
+    let idem_key = require_idempotency_key(&headers)?;
+    if req.card_token.trim().is_empty() {
+        return Err(ApiError::BadRequest("card_token is required".into()));
+    }
+
+    // Canonical hash includes invoice_id so reusing a key across invoices is a
+    // hash mismatch → 422 (caller bug).
+    let canonical = json!({
+        "invoice_id": invoice_id,
+        "card_token": req.card_token,
+    })
+    .to_string();
+    let request_hash = sha256_hex(&canonical);
+
+    // ---- [2] Idempotency lookup. Catches same-key replays before we touch
+    // the invoice gate.
+    let existing: Option<ExistingAttempt> = sqlx::query_as(
+        "SELECT id, status, request_hash, response_snapshot
+         FROM payment_attempts
+         WHERE business_id = $1 AND idempotency_key = $2",
+    )
+    .bind(business_id.0)
+    .bind(&idem_key)
+    .fetch_optional(&state.db)
+    .await?;
+
+    if let Some(prev) = existing {
+        if prev.request_hash != request_hash {
+            return Err(ApiError::Unprocessable(
+                "idempotency_key was used with a different request body".into(),
+            ));
+        }
+        match prev.status.as_str() {
+            "succeeded" | "failed" => {
+                // Terminal: replay byte-identical snapshot. Snapshot is written
+                // in the same tx as the terminal update so it's always present
+                // for terminal rows.
+                let snap = prev.response_snapshot.ok_or(ApiError::Internal)?;
+                return Ok((StatusCode::OK, Json(snap)).into_response());
+            }
+            "pending" => {
+                // Still in flight (sync path returned 202, reconciler hasn't
+                // settled yet). Per DESIGN.md §1: 409 with attempt_id so caller
+                // polls instead of opening a parallel attempt.
+                return Ok((
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "error": {
+                            "code": "in_flight",
+                            "message": "previous attempt with this idempotency key is still in flight",
+                            "attempt_id": prev.id,
+                        }
+                    })),
+                )
+                    .into_response());
+            }
+            _ => return Err(ApiError::Internal),
+        }
+    }
+
+    // ---- [3] Gate + reserve attempt, atomically.
+    // The state-conditional UPDATE serializes concurrent /pay on the same
+    // invoice — exactly one transaction sees a row. UPDATE precedes INSERT so
+    // losers leave no garbage payment_attempt rows (DESIGN.md §3a).
+    let mut tx = state.db.begin().await?;
+
+    let gate: Option<(i64,)> = sqlx::query_as(
+        "UPDATE invoices SET state = 'processing', updated_at = now()
+         WHERE id = $1 AND business_id = $2 AND state = 'open'
+         RETURNING total_cents",
+    )
+    .bind(invoice_id)
+    .bind(business_id.0)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let amount_cents = match gate {
+        Some((cents,)) => cents,
+        None => {
+            tx.rollback().await?;
+            let (status, body) =
+                classify_gate_failure(&state.db, business_id.0, invoice_id).await;
+            return Ok((status, body).into_response());
+        }
+    };
+
+    let attempt_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO payment_attempts
+            (invoice_id, business_id, idempotency_key, request_hash, status, card_token)
+         VALUES ($1, $2, $3, $4, 'pending', $5)
+         RETURNING id",
+    )
+    .bind(invoice_id)
+    .bind(business_id.0)
+    .bind(&idem_key)
+    .bind(&request_hash)
+    .bind(&req.card_token)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    // ---- [4] PSP call outside the tx. 5s hard timeout (see DESIGN.md §3b).
+    let outcome = state
+        .psp
+        .charge(amount_cents, &req.card_token, &idem_key)
+        .await;
+
+    // ---- [5] Settle.
+    match outcome {
+        PspOutcome::Succeeded { psp_ref } => {
+            let body = settle_terminal(
+                &state.db,
+                business_id.0,
+                invoice_id,
+                attempt_id,
+                &Terminal::Succeeded { psp_ref },
+            )
+            .await?;
+            Ok((StatusCode::OK, Json(body)).into_response())
+        }
+        PspOutcome::Failed { code } => {
+            let body = settle_terminal(
+                &state.db,
+                business_id.0,
+                invoice_id,
+                attempt_id,
+                &Terminal::Failed { code },
+            )
+            .await?;
+            Ok((StatusCode::OK, Json(body)).into_response())
+        }
+        PspOutcome::InFlight | PspOutcome::Timeout | PspOutcome::NetworkError(_) => {
+            // Non-terminal: leave attempt pending, leave invoice processing.
+            // The reconciler will settle later.
+            let attempt = read_attempt(&state.db, attempt_id).await?;
+            let body = json!({
+                "attempt": attempt,
+                "invoice_state": "processing",
+                "message": "payment in flight; the reconciler will settle and a webhook will fire",
+            });
+            Ok((StatusCode::ACCEPTED, Json(body)).into_response())
+        }
+    }
+}
+
+pub(crate) enum Terminal {
+    Succeeded { psp_ref: String },
+    Failed { code: String },
+}
+
+// Terminal settlement, one transaction:
+//   - UPDATE payment_attempt (conditional on status='pending')
+//   - UPDATE invoice (conditional on state='processing')
+//   - INSERT webhook_deliveries rows for each registered endpoint
+//   - UPDATE payment_attempt.response_snapshot with the final response body
+//
+// All conditional UPDATEs use the status/state filter so a race with the
+// reconciler resolves cleanly: whoever loses no-ops, neither overwrites
+// the other, no double webhooks (DESIGN.md §2 reconciler section).
+pub(crate) async fn settle_terminal(
+    db: &PgPool,
+    business_id: Uuid,
+    invoice_id: Uuid,
+    attempt_id: Uuid,
+    outcome: &Terminal,
+) -> sqlx::Result<Value> {
+    let mut tx = db.begin().await?;
+
+    let (next_status, next_state, event_type, psp_ref, failure_code) = match outcome {
+        Terminal::Succeeded { psp_ref } => (
+            "succeeded",
+            "paid",
+            "invoice.paid",
+            Some(psp_ref.as_str()),
+            None,
+        ),
+        Terminal::Failed { code } => (
+            "failed",
+            "open",
+            "invoice.payment_failed",
+            None,
+            Some(code.as_str()),
+        ),
+    };
+
+    let attempt: PaymentAttempt = sqlx::query_as(
+        "UPDATE payment_attempts
+         SET status = $1, psp_ref = $2, failure_code = $3, completed_at = now()
+         WHERE id = $4 AND status = 'pending'
+         RETURNING id, invoice_id, status, psp_ref, failure_code, created_at, completed_at",
+    )
+    .bind(next_status)
+    .bind(psp_ref)
+    .bind(failure_code)
+    .bind(attempt_id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "UPDATE invoices
+         SET state = $1, updated_at = now()
+         WHERE id = $2 AND business_id = $3 AND state = 'processing'",
+    )
+    .bind(next_state)
+    .bind(invoice_id)
+    .bind(business_id)
+    .execute(&mut *tx)
+    .await?;
+
+    // Webhook fan-out. Same transaction as the state change — DESIGN.md §4's
+    // correctness pin: commit ⇒ delivery guaranteed-eventually, rollback ⇒
+    // no ghost notification.
+    let payload = json!({
+        "event": event_type,
+        "invoice_id": invoice_id,
+        "attempt_id": attempt_id,
+        "psp_ref": psp_ref,
+        "failure_code": failure_code,
+    });
+    sqlx::query(
+        "INSERT INTO webhook_deliveries (endpoint_id, event_type, payload)
+         SELECT id, $1, $2::jsonb FROM webhook_endpoints WHERE business_id = $3",
+    )
+    .bind(event_type)
+    .bind(&payload)
+    .bind(business_id)
+    .execute(&mut *tx)
+    .await?;
+
+    // Store the response snapshot for future idempotent replays.
+    let response = json!({
+        "attempt": attempt,
+        "invoice_state": next_state,
+    });
+    sqlx::query("UPDATE payment_attempts SET response_snapshot = $1 WHERE id = $2")
+        .bind(&response)
+        .bind(attempt_id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(response)
+}
+
+async fn read_attempt(db: &PgPool, attempt_id: Uuid) -> Result<PaymentAttempt, ApiError> {
+    let row: PaymentAttempt = sqlx::query_as(
+        "SELECT id, invoice_id, status, psp_ref, failure_code, created_at, completed_at
+         FROM payment_attempts WHERE id = $1",
+    )
+    .bind(attempt_id)
+    .fetch_one(db)
+    .await?;
+    Ok(row)
+}
+
+// --- Webhook endpoints -------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct CreateWebhookEndpointRequest {
+    pub url: String,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct WebhookEndpoint {
+    pub id: Uuid,
+    pub url: String,
+    /// Returned exactly once at creation, like the API key secret.
+    pub signing_secret: String,
+    pub created_at: DateTime<Utc>,
+}
+
+pub async fn create_webhook_endpoint(
+    State(state): State<AppState>,
+    Extension(business_id): Extension<BusinessId>,
+    Json(req): Json<CreateWebhookEndpointRequest>,
+) -> Result<(StatusCode, Json<WebhookEndpoint>), ApiError> {
+    if req.url.trim().is_empty() {
+        return Err(ApiError::BadRequest("url is required".into()));
+    }
+    // Re-use the 256-bit base62 key generator for the HMAC secret. Same
+    // entropy/format as API keys, same one-time-disclosure pattern.
+    let secret = generate_key();
+
+    let row: WebhookEndpoint = sqlx::query_as(
+        "INSERT INTO webhook_endpoints (business_id, url, signing_secret)
+         VALUES ($1, $2, $3)
+         RETURNING id, url, signing_secret, created_at",
+    )
+    .bind(business_id.0)
+    .bind(req.url.trim())
+    .bind(&secret)
+    .fetch_one(&state.db)
+    .await?;
+
+    Ok((StatusCode::CREATED, Json(row)))
 }

@@ -13,10 +13,10 @@ pub enum ApiError {
     Unauthorized,
     #[error("not found")]
     NotFound,
-    #[error("conflict: {0}")]
-    Conflict(String),
     #[error("bad request: {0}")]
     BadRequest(String),
+    #[error("unprocessable: {0}")]
+    Unprocessable(String),
     #[error("internal error")]
     Internal,
 }
@@ -34,8 +34,12 @@ impl IntoResponse for ApiError {
                 "not_found",
                 "resource not found".into(),
             ),
-            Self::Conflict(m) => (StatusCode::CONFLICT, "conflict", m.clone()),
             Self::BadRequest(m) => (StatusCode::BAD_REQUEST, "bad_request", m.clone()),
+            Self::Unprocessable(m) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "unprocessable_entity",
+                m.clone(),
+            ),
             Self::Internal => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal_error",

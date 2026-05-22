@@ -2,6 +2,7 @@ mod auth;
 mod error;
 mod handlers;
 mod psp;
+mod reconciler;
 
 #[cfg(test)]
 mod tests;
@@ -55,6 +56,11 @@ async fn main() -> anyhow::Result<()> {
 
     let psp = psp::PspClient::new(psp_url, Duration::from_secs(5))?;
     let state = AppState { db, psp };
+
+    // Background reconciler — settles attempts the sync /pay path couldn't
+    // resolve (PSP timeout, network error, in-flight 409).
+    let _reconciler = reconciler::spawn(state.clone(), reconciler::ReconcilerConfig::default());
+
     let app = build_app(state);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
@@ -79,6 +85,11 @@ pub fn build_app(state: AppState) -> Router {
             post(handlers::create_invoice).get(handlers::list_invoices),
         )
         .route("/invoices/{id}", get(handlers::get_invoice))
+        .route("/invoices/{id}/pay", post(handlers::pay_invoice))
+        .route(
+            "/webhook-endpoints",
+            post(handlers::create_webhook_endpoint),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_api_key,
