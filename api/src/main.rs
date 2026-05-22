@@ -3,6 +3,7 @@ mod error;
 mod handlers;
 mod psp;
 mod reconciler;
+mod webhook_worker;
 
 #[cfg(test)]
 mod tests;
@@ -60,6 +61,10 @@ async fn main() -> anyhow::Result<()> {
     // Background reconciler — settles attempts the sync /pay path couldn't
     // resolve (PSP timeout, network error, in-flight 409).
     let _reconciler = reconciler::spawn(state.clone(), reconciler::ReconcilerConfig::default());
+
+    // Webhook delivery worker — drains webhook_deliveries with HMAC-signed
+    // POSTs, retries with exponential+jitter backoff, gives up at 8 attempts.
+    let _webhook = webhook_worker::spawn(state.clone(), webhook_worker::WorkerConfig::default());
 
     let app = build_app(state);
 

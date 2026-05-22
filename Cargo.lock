@@ -41,6 +41,7 @@ dependencies = [
  "base62",
  "chrono",
  "hex",
+ "hmac",
  "rand 0.8.6",
  "reqwest",
  "serde",

@@ -1089,3 +1089,277 @@ async fn reconciler_settles_pending_attempt_after_psp_recovers(pool: PgPool) {
         "reconciler should have settled the attempt to paid"
     );
 }
+
+// ===========================================================================
+// Webhook worker tests
+// ===========================================================================
+
+#[derive(Clone, Debug)]
+struct ReceivedRequest {
+    body: Vec<u8>,
+    timestamp: String,
+    signature: String,
+    event_id: String,
+}
+
+#[derive(Default)]
+struct ReceiverState {
+    received: Mutex<Vec<ReceivedRequest>>,
+    /// HTTP status code the receiver returns. Defaults to 200.
+    status_code: Mutex<u16>,
+}
+
+struct FakeReceiver {
+    url: String,
+    state: Arc<ReceiverState>,
+    handle: JoinHandle<()>,
+}
+
+impl FakeReceiver {
+    async fn start_with_status(code: u16) -> Self {
+        let state = Arc::new(ReceiverState {
+            received: Mutex::new(Vec::new()),
+            status_code: Mutex::new(code),
+        });
+        let app = Router::new()
+            .route("/", axum::routing::post(receive))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/");
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Self { url, state, handle }
+    }
+
+    async fn start() -> Self {
+        Self::start_with_status(200).await
+    }
+
+    fn received(&self) -> Vec<ReceivedRequest> {
+        self.state.received.lock().unwrap().clone()
+    }
+}
+
+impl Drop for FakeReceiver {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+async fn receive(
+    State(state): State<Arc<ReceiverState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let h = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned()
+    };
+    state.received.lock().unwrap().push(ReceivedRequest {
+        body: body.to_vec(),
+        timestamp: h("webhook-timestamp"),
+        signature: h("webhook-signature"),
+        event_id: h("webhook-event-id"),
+    });
+    let code = *state.status_code.lock().unwrap();
+    (StatusCode::from_u16(code).unwrap(), ()).into_response()
+}
+
+/// Convenience: register endpoint, pay an invoice → produces exactly one
+/// pending webhook_deliveries row pointing at the receiver.
+async fn setup_pending_webhook(
+    app: &Router,
+    state: &AppState,
+    receiver_url: &str,
+) -> String {
+    let (_b, key, _kid) = bootstrap(app, "Acme").await;
+    let ep_resp = app
+        .clone()
+        .oneshot(post(
+            "/webhook-endpoints",
+            json!({ "url": receiver_url }),
+            Some(&key),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(ep_resp.status(), StatusCode::CREATED);
+    let signing_secret = read_json(ep_resp).await["signing_secret"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let cust = make_customer(app, &key, "jane").await;
+    let inv = make_invoice(app, &key, &cust).await;
+    let pay = app
+        .clone()
+        .oneshot(pay_request(&inv, "k1", "tok_success", &key))
+        .await
+        .unwrap();
+    assert_eq!(pay.status(), StatusCode::OK);
+
+    // Sanity: exactly one pending delivery exists.
+    let count: (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM webhook_deliveries WHERE status = 'pending'",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(count.0, 1, "expected exactly one pending delivery");
+
+    signing_secret
+}
+
+#[sqlx::test]
+async fn webhook_worker_delivers_with_correct_signature(pool: PgPool) {
+    let psp = FakePsp::start().await;
+    let receiver = FakeReceiver::start().await;
+    let state = test_state_with_psp(pool, psp.url.clone(), Duration::from_secs(2));
+    let app = build_app(state.clone());
+
+    let signing_secret = setup_pending_webhook(&app, &state, &receiver.url).await;
+
+    // Drive one tick.
+    let processed = crate::webhook_worker::run_once(
+        &state,
+        crate::webhook_worker::WorkerConfig::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(processed, 1);
+
+    // Receiver got exactly one POST.
+    let received = receiver.received();
+    assert_eq!(received.len(), 1, "receiver should have been called once");
+    let r = &received[0];
+
+    // Signature must verify against the body the receiver actually saw.
+    assert!(!r.signature.is_empty(), "signature header must be set");
+    assert!(!r.event_id.is_empty(), "event-id header must be set");
+    let timestamp: i64 = r
+        .timestamp
+        .parse()
+        .expect("timestamp header must be numeric");
+    let expected =
+        crate::webhook_worker::sign_for_test(&signing_secret, timestamp, &r.body);
+    assert_eq!(
+        r.signature, expected,
+        "HMAC must match (secret + timestamp + body bytes the receiver got)"
+    );
+
+    // Row is now succeeded.
+    let row: (String, i32) =
+        sqlx::query_as("SELECT status, attempts FROM webhook_deliveries LIMIT 1")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(row.0, "succeeded");
+    assert_eq!(row.1, 1);
+}
+
+#[sqlx::test]
+async fn webhook_worker_retries_on_5xx_response(pool: PgPool) {
+    let psp = FakePsp::start().await;
+    let receiver = FakeReceiver::start_with_status(500).await;
+    let state = test_state_with_psp(pool, psp.url.clone(), Duration::from_secs(2));
+    let app = build_app(state.clone());
+
+    let _ = setup_pending_webhook(&app, &state, &receiver.url).await;
+
+    let processed = crate::webhook_worker::run_once(
+        &state,
+        crate::webhook_worker::WorkerConfig::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(processed, 1);
+
+    // Row stays pending, attempts bumped, retry scheduled for the future.
+    let row: (String, i32, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
+        "SELECT status, attempts, next_attempt_at FROM webhook_deliveries LIMIT 1",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(row.0, "pending");
+    assert_eq!(row.1, 1);
+    assert!(
+        row.2 >= chrono::Utc::now() - chrono::Duration::seconds(1),
+        "next_attempt_at must be set to a future or near-now timestamp"
+    );
+}
+
+#[sqlx::test]
+async fn webhook_worker_marks_failed_permanently_after_max_attempts(pool: PgPool) {
+    let psp = FakePsp::start().await;
+    let receiver = FakeReceiver::start_with_status(500).await;
+    let state = test_state_with_psp(pool, psp.url.clone(), Duration::from_secs(2));
+    let app = build_app(state.clone());
+
+    let _ = setup_pending_webhook(&app, &state, &receiver.url).await;
+
+    // Override: 3 attempts max, zero backoff so the next tick picks the row
+    // up immediately. The compute_backoff base.is_zero() short-circuit returns
+    // ZERO so next_attempt_at = now() exactly, which the next tick's
+    // `<= now()` filter accepts.
+    let config = crate::webhook_worker::WorkerConfig {
+        tick: Duration::from_secs(1),
+        batch_size: 10,
+        request_timeout: Duration::from_secs(2),
+        max_attempts: 3,
+        backoff_base: Duration::ZERO,
+        backoff_cap: Duration::from_secs(1),
+    };
+
+    for tick in 0..3 {
+        let n = crate::webhook_worker::run_once(&state, config)
+            .await
+            .unwrap();
+        assert_eq!(n, 1, "tick {tick}: expected the row to be picked up");
+    }
+
+    let row: (String, i32) =
+        sqlx::query_as("SELECT status, attempts FROM webhook_deliveries LIMIT 1")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(row.0, "failed_permanently");
+    assert_eq!(row.1, 3);
+    assert_eq!(receiver.received().len(), 3, "receiver hit on every retry");
+}
+
+#[sqlx::test]
+async fn webhook_worker_skips_succeeded_rows_on_subsequent_ticks(pool: PgPool) {
+    // A row already succeeded should not be re-delivered.
+    let psp = FakePsp::start().await;
+    let receiver = FakeReceiver::start().await;
+    let state = test_state_with_psp(pool, psp.url.clone(), Duration::from_secs(2));
+    let app = build_app(state.clone());
+
+    let _ = setup_pending_webhook(&app, &state, &receiver.url).await;
+
+    let n1 = crate::webhook_worker::run_once(
+        &state,
+        crate::webhook_worker::WorkerConfig::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(n1, 1);
+
+    let n2 = crate::webhook_worker::run_once(
+        &state,
+        crate::webhook_worker::WorkerConfig::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(n2, 0, "subsequent tick must not re-pick succeeded rows");
+    assert_eq!(
+        receiver.received().len(),
+        1,
+        "receiver must be hit exactly once"
+    );
+}
