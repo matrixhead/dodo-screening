@@ -69,7 +69,6 @@ struct PendingAttempt {
     id: Uuid,
     invoice_id: Uuid,
     business_id: Uuid,
-    idempotency_key: String,
     card_token: String,
     total_cents: i64,
 }
@@ -80,7 +79,7 @@ pub async fn run_once(state: &AppState, config: ReconcilerConfig) -> sqlx::Resul
     let min_age_secs: i32 = config.min_age.as_secs().min(i32::MAX as u64) as i32;
 
     let pending: Vec<PendingAttempt> = sqlx::query_as(
-        "SELECT pa.id, pa.invoice_id, pa.business_id, pa.idempotency_key,
+        "SELECT pa.id, pa.invoice_id, pa.business_id,
                 pa.card_token, i.total_cents
          FROM payment_attempts pa
          JOIN invoices i ON i.id = pa.invoice_id
@@ -102,8 +101,12 @@ pub async fn run_once(state: &AppState, config: ReconcilerConfig) -> sqlx::Resul
 }
 
 async fn replay_one(db: &PgPool, psp: &PspClient, p: &PendingAttempt) {
+    // PSP key = attempt_id (same as the sync /pay path; see handlers.rs).
+    // Replay safety hinges on this matching what the sync path sent: the PSP
+    // returns its cached response keyed by attempt_id, so we never double-charge.
+    let psp_idem = p.id.to_string();
     let outcome = psp
-        .charge(p.total_cents, &p.card_token, &p.idempotency_key)
+        .charge(p.total_cents, &p.card_token, &psp_idem)
         .await;
 
     let terminal = match outcome {

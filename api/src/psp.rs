@@ -7,9 +7,12 @@
 //   invoice `processing`, return 202. We never flip processing→open on a
 //   non-definitive PSP outcome.
 //
-// * The `Idempotency-Key` header is forwarded from caller → us → PSP. That's
-//   the contract that makes the reconciler's replay safe: hitting the PSP
-//   again with the same key returns the original response from its cache.
+// * The `Idempotency-Key` header sent to the PSP is the **payment_attempt id**,
+//   not the client-supplied key. Our idempotency is tenant-scoped
+//   (UNIQUE business_id, idempotency_key); the PSP's keyspace is global. Using
+//   attempt_id keeps them decoupled — two tenants reusing the same client key
+//   don't collide on the PSP — while still making the reconciler's replay safe
+//   (same attempt_id ⇒ same cached PSP response).
 
 use std::time::Duration;
 

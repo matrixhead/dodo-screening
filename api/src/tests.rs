@@ -962,6 +962,61 @@ async fn same_idempotency_key_returns_cached_response_no_second_psp_call(pool: P
     );
 }
 
+// ---- (2b) Multi-tenant: same client key does NOT collide at the PSP -------
+
+#[sqlx::test]
+async fn two_businesses_reusing_same_client_key_each_charge_independently(pool: PgPool) {
+    // Regression test for a real bug: if we forwarded the client's
+    // idempotency_key verbatim to the PSP, Business A and Business B using the
+    // same key (say "foo") would collide in the PSP's global keyspace — the
+    // second business would get the first's cached response. We forward
+    // attempt_id instead, so the keys are disjoint.
+    let fake = FakePsp::start().await;
+    let app = build_app(test_state_with_psp(
+        pool,
+        fake.url.clone(),
+        Duration::from_secs(2),
+    ));
+
+    let (_, key_a, _) = bootstrap(&app, "Acme").await;
+    let (_, key_b, _) = bootstrap(&app, "Beta").await;
+    let cust_a = make_customer(&app, &key_a, "alice").await;
+    let cust_b = make_customer(&app, &key_b, "bob").await;
+    let inv_a = make_invoice(&app, &key_a, &cust_a).await;
+    let inv_b = make_invoice(&app, &key_b, &cust_b).await;
+
+    // Both tenants use the *same* client-supplied idempotency key.
+    let r_a = app
+        .clone()
+        .oneshot(pay_request(&inv_a, "shared-key", "tok_success", &key_a))
+        .await
+        .unwrap();
+    let r_b = app
+        .clone()
+        .oneshot(pay_request(&inv_b, "shared-key", "tok_success", &key_b))
+        .await
+        .unwrap();
+
+    assert_eq!(r_a.status(), StatusCode::OK);
+    assert_eq!(r_b.status(), StatusCode::OK);
+    let body_a = read_json(r_a).await;
+    let body_b = read_json(r_b).await;
+    assert_eq!(body_a["invoice_state"], "paid");
+    assert_eq!(body_b["invoice_state"], "paid");
+
+    // Distinct psp_refs prove the PSP processed both charges — not one cached
+    // replay of the other.
+    assert_ne!(
+        body_a["attempt"]["psp_ref"], body_b["attempt"]["psp_ref"],
+        "each tenant must get its own PSP charge, not a cached replay"
+    );
+    assert_eq!(
+        fake.charges(),
+        2,
+        "PSP must see two distinct charges (not 1 + cached replay)"
+    );
+}
+
 // ---- (3) PSP-failure tests (two flavours) ---------------------------------
 
 #[sqlx::test]

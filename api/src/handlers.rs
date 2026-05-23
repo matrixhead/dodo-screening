@@ -602,9 +602,15 @@ pub async fn pay_invoice(
     tx.commit().await?;
 
     // ---- [4] PSP call outside the tx. 5s hard timeout (see DESIGN.md §3b).
+    // We forward `attempt_id` (not the client's idempotency_key) as the PSP's
+    // Idempotency-Key. Our (business_id, idempotency_key) uniqueness is tenant-
+    // scoped; the PSP's keyspace is global from its POV. Using attempt_id keeps
+    // them decoupled — two businesses can reuse the same client key without
+    // colliding at the PSP. See DESIGN.md §2 ("PSP extension").
+    let psp_idem = attempt_id.to_string();
     let outcome = state
         .psp
-        .charge(amount_cents, &req.card_token, &idem_key)
+        .charge(amount_cents, &req.card_token, &psp_idem)
         .await;
 
     // ---- [5] Settle.

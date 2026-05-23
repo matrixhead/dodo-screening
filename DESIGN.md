@@ -25,10 +25,10 @@ Column schemas live in `api/migrations/`. PKs are `uuid` with `gen_random_uuid()
 
 ### Table notes
 
-- **api_keys** — separate table; rotation and revocation are first-class. SHA-256 `key_hash` + 8-char `key_prefix`; plaintext never persisted.
-- **invoices** — `total_cents` is `bigint` (no floats in the money path). `line_items` JSONB (never queried per-line). `state` as `text + CHECK`, not a PG enum.
-- **payment_attempts** — one row per try, with idempotency inline (`idempotency_key`, `request_hash`, `response_snapshot`). `business_id` denormalized for the unique constraint; `card_token` stored so the reconciler replays faithfully.
-- **webhook_endpoints / webhook_deliveries** — split so delivery state is per-event, not per-endpoint.
+- **api_keys** — separate table; rotation/revocation first-class. SHA-256 `key_hash` + 8-char `key_prefix`; plaintext never persisted.
+- **invoices** — `total_cents` is `bigint` (no floats in money path). `line_items` JSONB (never queried per-line). `state` as `text + CHECK`, not PG enum.
+- **payment_attempts** — one row per try, idempotency inline (`idempotency_key`, `request_hash`, `response_snapshot`). `business_id` denormalized for uniqueness; `card_token` stored so reconciler replays faithfully.
+- **webhook_endpoints / webhook_deliveries** — split so delivery state is per-event.
 
 ### Constraints & indexes
 
@@ -38,7 +38,7 @@ Not modeled: separate `line_items` table, separate idempotency table, soft delet
 
 ### At 100× scale
 
-`line_items` becomes a real table for reporting aggregates; `webhook_deliveries` moves off Postgres polling onto a queue (SQS / Redis Streams); `api_keys` lookup gets a short-TTL cache; `payment_attempts` partitioned by `created_at`.
+`line_items` becomes a real table; `webhook_deliveries` moves to a queue (SQS / Redis Streams); `api_keys` gets a short-TTL cache; `payment_attempts` partitioned by `created_at`.
 
 ---
 
@@ -78,7 +78,9 @@ PSP call has a ~5 s timeout. Definitive answer in time → resolve synchronously
 
 ### PSP extension
 
-The mock-PSP spec doesn't mention idempotency; we require it. The reconciler depends on the PSP returning the original result on replay. While in-flight → `409 + Retry-After`. Replay and retry are the same `POST /charge`. Matches Stripe-style PSPs.
+The mock-PSP spec doesn't mention idempotency; we require it. The reconciler depends on the PSP returning the original result on replay. While in-flight → `409 + Retry-After`. Replay and retry are the same `POST /charge`.
+
+PSP's `Idempotency-Key` is **`payment_attempt.id`**, not the client's header. Ours is tenant-scoped (`UNIQUE business_id, idempotency_key`); the PSP's keyspace is global (we look like one merchant to it). Forwarding the client key verbatim would let two tenants reusing `"foo"` collide — the second would get the first's cached charge. `attempt_id` decouples the keyspaces while preserving replay safety.
 
 ---
 
@@ -96,7 +98,7 @@ RETURNING ...
 
 Postgres serializes the row update — exactly one of N racing transactions affects the row, the rest see 0 rows and return 409. The state machine itself is the lock.
 
-Passed on `SELECT … FOR UPDATE` (holds the row through the 5 s PSP call), per-invoice advisory locks (round-trip + crash orphans), optimistic version columns (equivalent semantics, more bookkeeping), `SERIALIZABLE` (pessimistic retries for single-row contention).
+Passed on `SELECT … FOR UPDATE` (holds row through 5s PSP call), advisory locks (crash orphans), version columns (equivalent semantics, more bookkeeping), `SERIALIZABLE` (retries for single-row contention).
 
 The same pattern guards the attempt row (`WHERE status='pending'`) so sync path and reconciler can't both apply a terminal update.
 
@@ -112,7 +114,7 @@ reqwest times out at 5 s. Attempt stays `pending`, invoice stays `processing`, r
 
 ### (c) PSP succeeded but our service crashed
 
-Pre-crash: attempt `pending`, invoice `processing`, PSP holds the `succeeded` response. Post-restart: the reconciler replays; PSP returns the cached response — **it does not re-charge**. We settle as if for the first time (attempt + invoice + webhook in one tx). **No double-charge** because the PSP is the source of truth for whether money moved.
+Pre-crash: attempt `pending`, invoice `processing`, PSP holds the `succeeded` response. Post-restart: reconciler replays; PSP returns the cached response — **it does not re-charge**. We settle as if first time (attempt + invoice + webhook in one tx). **No double-charge** — PSP is source of truth for whether money moved.
 
 ### (d) Idempotency key reused with a different body
 
@@ -156,15 +158,15 @@ Worker shape: in-process tokio task, same pattern as the reconciler.
 
 **Revocation.** Sets `revoked_at = COALESCE(revoked_at, now())` — idempotent. POST-with-action (not DELETE) so the row stays for audit. Scoped by `business_id`; cross-tenant revoke returns `404`.
 
-**Blast radius if leaked.** Scoped to one business. The attacker can read data and create bogus invoices (no money moves). The worst case is **registering an attacker-controlled webhook endpoint** — future `invoice.paid` events would leak customer emails, amounts, and timing. Strongest case for the audit log in §7: a revoked key's owner needs to enumerate what was added.
+**Blast radius if leaked.** Scoped to one business — read data, create bogus invoices (no money moves). Worst case: **registering an attacker-controlled webhook endpoint** — future `invoice.paid` events would leak customer emails, amounts, timing. Strongest case for the audit log in §7: a revoked key's owner must enumerate what was added.
 
 ---
 
 ## 6. What We Cut and Why
 
 - **Invoice states `draft`, `void`, `uncollectible`.** Create is atomic with line items. No cancellation lifecycle, no bad-debt write-off — businesses ignore unwanted invoices.
-- **Refunds and partial payments.** Explicit non-goals. Would add a `refund_attempts` table and new states (`refunded`, `partially_paid`).
-- **Dunning / auto-retry of failed payments.** A `failed` attempt moves the invoice back to `open`; the business decides whether to call `/pay` again. Auto-retry needs scheduling, notification cadence, and dunning rules — a feature, not a bug fix.
+- **Refunds and partial payments.** Non-goals. Would add a `refund_attempts` table and new states (`refunded`, `partially_paid`).
+- **Dunning / auto-retry of failed payments.** A `failed` attempt returns the invoice to `open`; the business decides when to retry. Auto-retry needs scheduling, cadence, dunning rules — a feature, not a bug fix.
 - **Per-event webhook subscriptions, endpoint listing/deletion.** All endpoints receive all event types — cleaner than a `(endpoint, event_type)` table for v1.
 - **Test-mode / scoped API keys, IP allowlists, key expiry.** Production-grade affordances; not load-bearing for the assignment.
 
@@ -175,5 +177,5 @@ Worker shape: in-process tokio task, same pattern as the reconciler.
 If this shipped tomorrow, the top three things missing:
 
 1. **Audit log / `events` table.** Every state change — invoice transitions, key mints + revocations, webhook endpoint registrations — needs an immutable record with `business_id`, `actor` (key id), `before`/`after`, timestamp. Without it, a business that revokes a leaked key can't enumerate what the attacker added. §5 hinges on this.
-2. **Observability.** Structured logs via `tracing` exist; dashboards don't. Need `/pay` p99 + error rate, `payment_attempts` pending-age, `webhook_deliveries` `failed_permanently` rate, reconciler tick duration — plus alerts on attempts pending > 10 min and webhook backlog growth. Today the only feedback channel is WARN logs.
-3. **Rate limiting.** Nothing throttles `/pay` per business or per IP. A leaked key can hammer the PSP; a misbehaving client can saturate the reconciler. Per-business token bucket on `/pay` plus an IP-based gate on `POST /businesses` (unauthenticated for bootstrap) is the minimum.
+2. **Observability.** `tracing` logs exist; dashboards don't. Need `/pay` p99 + error rate, `payment_attempts` pending-age, `webhook_deliveries` failed-permanently rate, reconciler tick duration — plus alerts on attempts pending > 10 min and webhook backlog growth. Today's only feedback channel is WARN logs.
+3. **Rate limiting.** Nothing throttles `/pay` per business or IP. A leaked key can hammer the PSP; a misbehaving client can saturate the reconciler. Per-business token bucket on `/pay` plus IP gate on `POST /businesses` is the minimum.
