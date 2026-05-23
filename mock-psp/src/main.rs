@@ -90,11 +90,17 @@ async fn charge(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
 
+    // No key: run inline, no idempotency tracking.
+    let Some(k) = key else {
+        let (status, body) = process_charge(&req.card_token).await;
+        return (status, Json(body)).into_response();
+    };
+
     // Idempotency check + reservation. Lock is held only across a hashmap
     // op; we never await while holding it.
-    if let Some(k) = &key {
+    let waiter = {
         let mut map = state.idempotency.lock().unwrap();
-        match map.get(k) {
+        match map.get(&k) {
             Some(Entry::InFlight) => {
                 return (
                     StatusCode::CONFLICT,
@@ -110,31 +116,48 @@ async fn charge(
                 return (*status, Json(body.clone())).into_response();
             }
             None => {
+                // Reserve and spawn the work on a detached task. A real PSP
+                // doesn't lose state if the client hangs up mid-charge, so
+                // we run process_charge to completion regardless of whether
+                // this request handler is still around to observe the result.
                 map.insert(k.clone(), Entry::InFlight);
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let map_arc = state.idempotency.clone();
+                let token = req.card_token.clone();
+                let k_task = k.clone();
+                tokio::spawn(async move {
+                    let (status, body) = process_charge(&token).await;
+                    {
+                        let mut map = map_arc.lock().unwrap();
+                        if status.is_success() {
+                            map.insert(
+                                k_task,
+                                Entry::Completed {
+                                    status,
+                                    body: body.clone(),
+                                },
+                            );
+                        } else {
+                            // Non-2xx (e.g. tok_network_error) → don't cache;
+                            // client is free to retry.
+                            map.remove(&k_task);
+                        }
+                    }
+                    let _ = tx.send((status, body));
+                });
+                rx
             }
         }
+    };
+
+    match waiter.await {
+        Ok((status, body)) => (status, Json(body)).into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "charge task dropped"})),
+        )
+            .into_response(),
     }
-
-    let (status, body) = process_charge(&req.card_token).await;
-
-    // Commit (or discard) the in-flight reservation. We only cache 2xx —
-    // a 500 from tok_network_error means "outcome unknown, please retry."
-    if let Some(k) = key {
-        let mut map = state.idempotency.lock().unwrap();
-        if status.is_success() {
-            map.insert(
-                k,
-                Entry::Completed {
-                    status,
-                    body: body.clone(),
-                },
-            );
-        } else {
-            map.remove(&k);
-        }
-    }
-
-    (status, Json(body)).into_response()
 }
 
 // Token table (from assignment spec):

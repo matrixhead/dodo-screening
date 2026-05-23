@@ -8,7 +8,7 @@ The interesting work is in **`DESIGN.md`** (the primary deliverable);
 this README covers how to run it.
 
 ## Demo Video
-
+https://www.loom.com/share/87c57ff8444542e68c8cdf05449cbe6e
 
 ## What's in the box
 
@@ -111,6 +111,24 @@ curl -s -X POST "http://localhost:3000/invoices/$IID2/pay" \
 # { "attempt": { ..., "status": "failed", "failure_code": "card_declined" },
 #   "invoice_state": "open" }   # ← invoice rolled back to open, retry allowed
 ```
+
+### 5. Read back an invoice
+
+`GET /invoices/{id}` returns the full record — useful for confirming a
+terminal state after a `202` (when the reconciler is still settling).
+
+```bash
+curl -s "http://localhost:3000/invoices/$IID" \
+  -H "Authorization: Bearer $KEY" | python3 -m json.tool
+```
+
+List variants:
+
+```bash
+# All invoices for this business
+curl -s "http://localhost:3000/invoices" \
+  -H "Authorization: Bearer $KEY" | python3 -m json.tool
+
 
 See **`API.md`** for the full endpoint reference and supported `card_token`
 values (`tok_success`, `tok_insufficient_funds`, `tok_card_declined`,
