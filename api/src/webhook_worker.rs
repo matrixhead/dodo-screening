@@ -225,7 +225,3 @@ fn compute_backoff(attempts: i32, base: Duration, cap: Duration) -> Duration {
     Duration::from_secs(jitter)
 }
 
-#[cfg(test)]
-pub(crate) fn sign_for_test(secret: &str, timestamp: i64, body: &[u8]) -> String {
-    sign(secret, timestamp, body)
-}

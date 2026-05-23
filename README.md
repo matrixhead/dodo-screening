@@ -123,8 +123,8 @@ values (`tok_success`, `tok_insufficient_funds`, `tok_card_declined`,
 DATABASE_URL=postgres://dodo:dodo@localhost:5433/dodo cargo test --workspace
 ```
 
-36 tests in `api/` (each gets an isolated DB via `sqlx::test`) plus 9 in
-`mock-psp/`. The three the assignment requires are:
+Four tests in `api/` cover the three assignment-mandated cases (each gets an
+isolated DB via `sqlx::test`) plus 9 in `mock-psp/`.
 
 | Test | File |
 |---|---|
